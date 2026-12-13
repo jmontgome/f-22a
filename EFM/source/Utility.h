@@ -5,6 +5,11 @@
 #include <string>
 // This file contains useful functions, mostly math.
 
+inline bool within_range(double value, double lower, double upper) 
+{
+	return value >= lower && value <= upper;
+};
+
 // Convert number from degrees to radians
 inline double rad(double x)
 {

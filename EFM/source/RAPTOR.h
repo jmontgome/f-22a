@@ -49,7 +49,6 @@ namespace FM_DATA
     double Aldop[] = { 60, 57.5, 55, 50, 45, 40, 35, 32.5, 30, 30, 30, 30, 30 };
     double CyMax[] = { 1.8, 1.85, 1.9, 1.85, 1.75, 1.6, 1.45, 1.35, 1.25, 1.15, 1.1, 1.05, 1.0 };
 
-
     double AoA_table[] = { 0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0 };
     double AoA_drag_factor[] = { 0.0, 0.005, 0.02, 0.082, 0.17, 0.275, 0.41, 0.58, 0.7, 0.81 };
 
@@ -90,6 +89,7 @@ namespace RAPTOR {
     double const wingspan = 13.56, length = 18.92, height = 5.08;
     double idle_rpm = 0.675;
     double const empty_mass = 19700;
+    double current_mass = 0;
 
     Vec3 left_wing_pos(center_of_mass.x - 0.8, center_of_mass.y + 0.5, -wingspan / 2);
     Vec3 right_wing_pos(center_of_mass.x - 0.8, center_of_mass.y + 0.5, wingspan / 2);
@@ -173,9 +173,22 @@ namespace RAPTOR {
     double takeoff_trim_cmd = 0.0;
     double tv_angle = 0.0;
 
+    enum AutoGcasState { INACTIVE, STANDBY, ACTIVE };
+    AutoGcasState auto_gcas_state = STANDBY;
+    double const AUTO_GCAS_DELAY = 1;
+    double const AUTO_GCAS_TERRAIN_BUFFER = 10.0;
+    double const AUTO_GCAS_ALTITUDE_FLOOR = 457.2;
+    double const AUTO_GCAS_ALTITUDE_CEILING = 2133.6;
+    double const AUTO_GCAS_MIN_ARM_SPEED_KNOTS = 130;
+    double const AUTO_GCAS_TARGET_FLIGHT_PATH_ANGLE = 35.0f;
+    double const AUTO_GCAS_TARGET_FLIGHT_PATH_ANGLE_OF_ATTACK_TOLERANCE = 10.0f;
+    double g_limit_auto_gcas = 13.0;
+    double g_limit_auto_gcas_tanks_equipped = 11.0;
+
+    double g_achievable = 0;
     double g_assist_pos = 0;
     double g_limit_positive = 9.5;
-    double g_limit_positive_tanks_equipped = 9.0;
+    double g_limit_positive_tanks_equipped = 7.0;
     double g_limit_negative = -4.0;
 
     double last_yaw_input = 0.0;

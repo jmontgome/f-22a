@@ -161,6 +161,147 @@ void simulate_fuel_consumption(double dt)
     RAPTOR::right_fuel_rate_kg_s = right_fuel_rate_kg_s;
 }
 
+void ed_fm_auto_gcas_state_set(RAPTOR::AutoGcasState state) {
+    switch (RAPTOR::auto_gcas_state) {
+        case RAPTOR::INACTIVE: {
+            if (state == RAPTOR::ACTIVE) {
+                //not possible, only the AUTO_GCAS program can set ACTIVE
+                break;
+            }
+            else if (state == RAPTOR::STANDBY) {
+                RAPTOR::auto_gcas_state = state;
+                break;
+            }
+        }
+        case RAPTOR::STANDBY: {
+            RAPTOR::auto_gcas_state = state;
+            break;
+        }
+        case RAPTOR::ACTIVE: {
+            if (state == RAPTOR::INACTIVE) {
+                // EFM AUTO_GCAS actively recovering, ignore
+                break;
+            }
+            else if (state == RAPTOR::STANDBY) {
+                RAPTOR::auto_gcas_state = state;
+                break;
+            }
+        }
+    }
+}
+
+void ed_fm_auto_gcas_update(double* pitch_cmd, double* roll_cmd) {
+    double static last_g = 0;
+
+    if (RAPTOR::auto_gcas_state != RAPTOR::INACTIVE) {
+        double v = RAPTOR::V_scalar;
+        double ias_ms = v * sqrt(RAPTOR::atmosphere_density / 1.225);
+        double ias_knots = ias_ms * 1.94384;
+        double r_alt = RAPTOR::altitude_AGL;
+        double descent = RAPTOR::velocity_world.y;
+        double horizontal_speed = sqrt(pow(RAPTOR::velocity_world.x, 2) +
+            pow(RAPTOR::velocity_world.z, 2));
+        double flight_path_angle = atan2(descent, horizontal_speed);
+        double bank_angle = RAPTOR::roll;
+
+        double airframe_g_limit = RAPTOR::external_fuel_stations.empty() 
+            ? RAPTOR::g_limit_auto_gcas : 
+            RAPTOR::g_limit_auto_gcas_tanks_equipped;
+        double q = 0.5 * RAPTOR::atmosphere_density * v * v;
+        double CyMax_v = lerp(FM_DATA::mach_table.data(), FM_DATA::CyMax, FM_DATA::mach_table.size(), RAPTOR::mach);
+        double n_aero = (CyMax_v * q * RAPTOR::S) / (RAPTOR::current_mass * 9.81);
+        double n_achievable = std::min(airframe_g_limit, n_aero);
+        double roll_rate_availble = lerp(FM_DATA::mach_table.data(), FM_DATA::OmxMax, FM_DATA::mach_table.size(), RAPTOR::mach);
+        double t_roll =  fabs(bank_angle) / roll_rate_availble;
+        if (n_achievable < 1) {
+           // tough luck, fly better
+           n_achievable = 1.1;
+        }
+        RAPTOR::g_achievable = n_achievable;
+
+        double pull_radius = 
+            (pow(v, 2) / ((n_achievable - 1) * 9.81));
+
+        double dh_pullup = pull_radius * (1 - cos(fabs(flight_path_angle)));
+        double dh_roll = fabs(descent) * t_roll;
+        double dh_delay = v * sin(fabs(flight_path_angle)) * RAPTOR::AUTO_GCAS_DELAY;
+
+        double altitude_threshold = dh_roll + dh_pullup + dh_delay + RAPTOR::AUTO_GCAS_TERRAIN_BUFFER;
+
+        if (flight_path_angle < 0 && r_alt < altitude_threshold
+            && RAPTOR::auto_gcas_state == RAPTOR::STANDBY
+            && !RAPTOR::gear_switch
+            && !RAPTOR::on_ground
+            && within_range(r_alt, RAPTOR::AUTO_GCAS_ALTITUDE_FLOOR, RAPTOR::AUTO_GCAS_ALTITUDE_CEILING)
+            && ias_knots > RAPTOR::AUTO_GCAS_MIN_ARM_SPEED_KNOTS) {
+            ed_fm_auto_gcas_state_set(RAPTOR::ACTIVE);
+        }
+
+        if (RAPTOR::auto_gcas_state == RAPTOR::ACTIVE) {
+            bool stalling = (abs(RAPTOR::g) < abs(last_g) && ias_knots < 150);
+            if (RAPTOR::g < 0 && last_g  > 0) stalling = false;
+            else if (RAPTOR::g > 0 && last_g < 0) stalling = false;
+            
+            if (stalling || flight_path_angle >= 0) {
+                //stalling or finishing recovery, max afterburner to help us
+                //completely pull away from the ground
+                RAPTOR::left_throttle_input = RAPTOR::right_throttle_input = 1.0;
+            }
+
+            double wrapped_roll = fmod(RAPTOR::roll + RAPTOR::pi, 2 * RAPTOR::pi);
+            if (wrapped_roll < 0) wrapped_roll += 2 * RAPTOR::pi;
+            wrapped_roll -= RAPTOR::pi;
+
+            double pitch_sign = (fabs(wrapped_roll) < RAPTOR::rad(90)) 
+                ? 1.0 : -1.0;
+            *pitch_cmd = stalling ? 0.0 : pitch_sign;
+
+            if (within_range(fabs(bank_angle), 
+                RAPTOR::rad(0), 
+                RAPTOR::rad(3))
+                || within_range(fabs(bank_angle),
+                RAPTOR::rad(177),
+                RAPTOR::rad(180))) {
+                *roll_cmd = 0.0;
+            }
+            else if (within_range(fabs(bank_angle),
+                RAPTOR::rad(0), 
+                RAPTOR::rad(30)) ||
+                within_range(fabs(bank_angle),
+                RAPTOR::rad(150),
+                RAPTOR::rad(180))) {
+                //slower rate so we can dedicate energy to the elevator.
+                //also, there is some input mapping going on that makes 0.7 
+                //actually equivalent to ~50% aileron authority
+                if (wrapped_roll > 0) *roll_cmd = -0.7;
+                else *roll_cmd = 0.7;
+            }
+            else {
+                if (wrapped_roll > 0) *roll_cmd = -1.0;
+                else *roll_cmd = 1.0;
+            }
+
+            double gcas_target_flight_angle = RAPTOR::rad(RAPTOR::AUTO_GCAS_TARGET_FLIGHT_PATH_ANGLE);
+            double gcas_target_flight_angle_tolerance = RAPTOR::rad(RAPTOR::AUTO_GCAS_TARGET_FLIGHT_PATH_ANGLE_OF_ATTACK_TOLERANCE);
+            bool pitch_at_target = RAPTOR::pitch >= gcas_target_flight_angle;
+            bool flight_path_at_target = flight_path_angle >= 0;
+            if (flight_path_at_target && pitch_at_target && 
+                ((RAPTOR::pitch - flight_path_angle) <= gcas_target_flight_angle_tolerance)) {
+                ed_fm_auto_gcas_state_set(RAPTOR::STANDBY);
+            }
+            else {
+                if (flight_path_at_target && pitch_at_target) {
+                    *pitch_cmd = 0.5;
+                }
+            }
+        }
+        if (RAPTOR::auto_gcas_state == RAPTOR::STANDBY || 
+            RAPTOR::auto_gcas_state == RAPTOR::INACTIVE)
+            last_g = 0;
+        else last_g = RAPTOR::g;
+    }
+}
+
 void reset_fm_state() {
     RAPTOR::pitch_input = RAPTOR::roll_input = RAPTOR::yaw_input = 0.0;
     RAPTOR::pitch_discrete = RAPTOR::roll_discrete = RAPTOR::yaw_discrete = 0.0;
@@ -407,16 +548,17 @@ void ed_fm_simulate(double dt) {
     double roll_cmd_source = RAPTOR::roll_analog ? RAPTOR::roll_input : RAPTOR::smoothed_roll_discrete;
     double yaw_cmd_source = RAPTOR::yaw_analog ? RAPTOR::yaw_input : RAPTOR::smoothed_yaw_discrete;
 
-    double aileron_scale = 1.0;
-    if (RAPTOR::mach > 0.75) {
-        if (RAPTOR::mach < 1.25) {
-            aileron_scale = 1.0 - ((RAPTOR::mach - 0.75) / (1.25 - 0.75)) * (1.0 - 0.3);
-        }
-        else {
-            aileron_scale = 0.3;
-        }
-    }
-    RAPTOR::aileron_animation_command = limit(roll_cmd_source * fabs(roll_cmd_source) * aileron_scale, -1.0, 1.0);
+    ed_fm_auto_gcas_update(&pitch_cmd_source, &roll_cmd_source);
+
+    //double aileron_scale = 1.0;
+    //if (RAPTOR::mach > 0.75) {
+        //if (RAPTOR::mach < 1.25) {
+            //aileron_scale = 1.0 - ((RAPTOR::mach - 0.75) / (1.25 - 0.75)) * (1.0 - 0.3);
+        //}
+        //else {
+            //aileron_scale = 0.3;
+        //}
+    //}
 
     if (RAPTOR::fm_clock < 0.1) {
         RAPTOR::left_elevon_command = RAPTOR::right_elevon_command = 0.0;
@@ -464,7 +606,6 @@ void ed_fm_simulate(double dt) {
         double ias_ms = RAPTOR::V_scalar * sqrt(RAPTOR::atmosphere_density / 1.225);
         double ias_knots = ias_ms * 1.94384;
 
-        double pitch_cmd_source = RAPTOR::pitch_analog ? RAPTOR::pitch_input : RAPTOR::smoothed_pitch_discrete;
         bool takeoff_trim_enabled = RAPTOR::on_ground &&
             ias_knots < 170.0 &&
             RAPTOR::pitch_trim == 0.0 &&
@@ -486,6 +627,7 @@ void ed_fm_simulate(double dt) {
             fabs(RAPTOR::roll) > 1.2217 ||
             RAPTOR::manual_trim_applied ||
             RAPTOR::alpha >= 9.0 ||
+            RAPTOR::auto_gcas_state == RAPTOR::ACTIVE ||
             ias_knots < 160.0;
 
         if (!autotrim_disabled) {
@@ -493,7 +635,6 @@ void ed_fm_simulate(double dt) {
             double pitch_rate_deg_s = RAPTOR::pitch_rate * RAPTOR::rad_to_deg;
             double q = 0.5 * RAPTOR::atmosphere_density * RAPTOR::V_scalar * RAPTOR::V_scalar;
             double q_scale = (q > 100.0) ? ref_q / q : 1.0;
-            double pitch_cmd_source = RAPTOR::pitch_analog ? RAPTOR::pitch_input : RAPTOR::smoothed_pitch_discrete;
 
             double pitch_rate_error = 0.0;
             if (pitch_cmd_source < -input_deadzone) {
@@ -537,14 +678,20 @@ void ed_fm_simulate(double dt) {
 
         const double g_reduction_factor = 0.1;
         double g_limit_pos = RAPTOR::external_fuel_stations.empty() ? RAPTOR::g_limit_positive : RAPTOR::g_limit_positive_tanks_equipped;
+        double g_limit_neg = RAPTOR::g_limit_negative;
+        if (RAPTOR::auto_gcas_state == RAPTOR::ACTIVE) {
+            double emergency_g_ceiling = RAPTOR::external_fuel_stations.empty() ? RAPTOR::g_limit_auto_gcas : RAPTOR::g_limit_auto_gcas_tanks_equipped;
+            double gcas_g_limit = std::min(emergency_g_ceiling, RAPTOR::g_achievable);
+            g_limit_pos = g_limit_neg = gcas_g_limit;
+        }
 
         if (RAPTOR::g > g_limit_pos && elevator_cmd > 0.0) {
             double g_excess = RAPTOR::g - g_limit_pos;
             elevator_cmd -= g_excess * g_reduction_factor;
             elevator_cmd = std::max(elevator_cmd, 0.0);
         }
-        else if (RAPTOR::g < RAPTOR::g_limit_negative && elevator_cmd < 0.0) {
-            double g_excess = RAPTOR::g_limit_negative - RAPTOR::g;
+        else if (RAPTOR::g < g_limit_neg && elevator_cmd < 0.0) {
+            double g_excess = g_limit_neg - RAPTOR::g;
             elevator_cmd += g_excess * g_reduction_factor;
             elevator_cmd = std::min(elevator_cmd, 0.0);
         }
@@ -555,8 +702,9 @@ void ed_fm_simulate(double dt) {
         double roll_cmd = roll_cmd_source * fabs(roll_cmd_source);
         double roll_damping = -RAPTOR::roll_rate * Kd_roll;
         roll_cmd += roll_damping;
-        RAPTOR::aileron_command = limit(RAPTOR::last_aileron_cmd + limit(roll_cmd - RAPTOR::last_aileron_cmd, -FM_DATA::max_aileron_rate * dt, FM_DATA::max_aileron_rate * dt), -1.0, 1.0);
+        RAPTOR::aileron_command = RAPTOR::aileron_animation_command = limit(RAPTOR::last_aileron_cmd + limit(roll_cmd - RAPTOR::last_aileron_cmd, -FM_DATA::max_aileron_rate * dt, FM_DATA::max_aileron_rate * dt), -1.0, 1.0);
         RAPTOR::last_aileron_cmd = RAPTOR::aileron_command;
+        //RAPTOR::aileron_animation_command = limit(roll_cmd_source * fabs(roll_cmd_source) * aileron_scale, -1.0, 1.0);
 
         RAPTOR::left_elevon_command = limit(elevator_cmd - RAPTOR::aileron_command, -1.0, 1.0);
         RAPTOR::right_elevon_command = limit(elevator_cmd + RAPTOR::aileron_command, -1.0, 1.0);
@@ -1006,7 +1154,7 @@ void ed_fm_set_current_mass_state(double mass, double center_of_mass_x, double c
     RAPTOR::center_of_mass.x = center_of_mass_x;
     RAPTOR::center_of_mass.y = center_of_mass_y;
     RAPTOR::center_of_mass.z = center_of_mass_z;
-
+    RAPTOR::current_mass = mass;
 }
 
 void ed_fm_set_current_state(double ax, double ay, double az, double vx, double vy, double vz, double px, double py, double pz,
